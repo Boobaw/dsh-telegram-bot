@@ -12,7 +12,7 @@ let runtimeStatus = {
   transport: 'https-ipv4',
   version: '0.4.1',
   agentBridge: 'v1',
-  codeRevision: 'goal-panel-mirror',
+  codeRevision: 'extension-point',
   lastPollAt: 0,
   lastMessageAt: 0,
   lastChatId: null,
