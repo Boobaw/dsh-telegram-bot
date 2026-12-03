@@ -10,7 +10,7 @@ let runtimeStatus = {
   username: '',
   updatedAt: new Date().toISOString(),
   transport: 'https-ipv4',
-  version: '0.4.1',
+  version: '0.5.0',
   agentBridge: 'v1',
   codeRevision: 'extension-point',
   lastPollAt: 0,
