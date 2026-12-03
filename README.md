@@ -131,6 +131,33 @@ await ctx.get('telegramTopics').send('Release', 'Build finished', [], { chat: 12
 
 The model-facing tool is `telegram_send`.
 
+## Extensions
+
+Another Host plugin can change what passes between Telegram and the sessions: read each incoming message first, rewrite or refuse each Bot API call into a chat, keep live drafts out of a chat, and add slash commands. Nothing changes unless a plugin registers an extension. It adds itself with `extend`, inside an effect so it goes away when that plugin unloads:
+
+```js
+export const inject = ['telegramTopics']
+
+export function apply(ctx) {
+  ctx.effect(() => ctx.get('telegramTopics').extend({
+    name: 'example',
+    async inbound(message, context) { /* ... */ },
+    async outbound(request, context) { /* ... */ },
+    liveDrafts(chatId) { return true },
+    commands: [{ command: 'example', description: { en: 'An example', ru: 'Пример' }, run: async (args, context) => {} }],
+  }))
+}
+```
+
+Every member but `name` is optional. Extensions run in the order they were added, each seeing what the one before it made.
+
+- `inbound(message, context)` gets each message from an allowed user and chat before the bot handles it: the Bot API message as it came, with `context.type` set to `message` or `edited_message`. It returns `undefined` to leave the message alone, `null` when it dealt with the message itself, or `{ message, marker, files }`: the message the bot should handle instead, a line put in front of its text in the prompt, and `{ [fileId]: Buffer }` for file ids the extension made up, which the bot then reads from there (kept for 15 minutes). An extension that throws drops the message, and the error is logged.
+- `outbound(request, context)` gets each Bot API call that names a chat, as `{ method, payload }`; for a file upload `{ method, payload, file }`, with the form fields in `payload` and `file` as `{ field, name, data, contentType }`. It returns `undefined` to send the call as it is, or another request of the same shape, which is sent as it is, past the other extensions. Throwing refuses the call: nothing is sent and the caller sees the error.
+- `liveDrafts(chatId)` returning `false` keeps a chat to finished messages: no "Generating" or "Thinking" placeholders and no live tool cards, only "typing..." and then the answer. One that throws counts as `false`.
+- `commands` adds slash commands to the menu and the `/help` line. `run(args, context)` gets the words after the command, and the context also has `message`. Names the bot uses itself are refused.
+
+`context` has `chatId`, `threadId`, `botId`, `language` (`en` or `ru`), `signal`, `target` (the topic fields for a request into this topic) and three functions: `send(request)` sends a request as it is, past the outbound extensions; `reply(text)` sends plain text into the topic the usual way, outbound extensions included; `download(fileId)` returns a file's bytes.
+
 ## Troubleshooting topics
 
 
@@ -222,7 +249,7 @@ node --check client.js
 npm test
 ```
 
-`src/app.js` is the Host runtime: Telegram polling, topic routing and the session bridge. `src/update-ledger.js` persists Telegram update cursors, `src/admission.js` uses the native DSH session queue. `src/formatting.js`, `src/state.js`, `src/status.js`, `src/utils.js`, `src/errors.js`, `src/config.js` and `src/constants.js` hold the supporting layers. `src/message-context.js` builds reply/quote/forward context, `src/topics.js` resolves topic names, direct-message topic targets and delivery checks, and `src/outbox.js` powers `dsh-telegram-send`, and `src/models.js` reads the Web model catalog for the Telegram picker. `src/index.js` is the public entry point; root `index.js` is the loader-compatible wrapper. Root `client.js` is the loader-compatible client bundle. `src/client.js` contains the client source. The plugin registers the model-facing `telegram_send` tool for posting into a Telegram topic.
+`src/app.js` is the Host runtime: Telegram polling, topic routing and the session bridge. `src/update-ledger.js` persists Telegram update cursors, `src/admission.js` uses the native DSH session queue. `src/formatting.js`, `src/state.js`, `src/status.js`, `src/utils.js`, `src/errors.js`, `src/config.js` and `src/constants.js` hold the supporting layers. `src/message-context.js` builds reply/quote/forward context, `src/topics.js` resolves topic names, direct-message topic targets and delivery checks, `src/outbox.js` powers `dsh-telegram-send`, `src/extensions.js` holds what other plugins add with `extend`, and `src/models.js` reads the Web model catalog for the Telegram picker. `src/index.js` is the public entry point; root `index.js` is the loader-compatible wrapper. Root `client.js` is the loader-compatible client bundle. `src/client.js` contains the client source. The plugin registers the model-facing `telegram_send` tool for posting into a Telegram topic.
 
 ## License
 

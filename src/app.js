@@ -37,6 +37,7 @@ import { composePrompt, DOWNLOAD_LIMIT_BYTES, downloadableFile, isForwarded, mes
 import { loadState, loadTopics, STATE_PATH, TOPICS_PATH } from './state.js'
 import { createUpdateAdmission } from './update-ledger.js'
 import { createOutbox } from './outbox.js'
+import { createExtensions, describeCommand } from './extensions.js'
 import { deliveredToTopic, isAutoCommandTopic, isTopicGone, resolveSendTarget, resolveTopicTarget, topicNameOf, topicTargetFor } from './topics.js'
 import { catalogKey, createModelCatalog, effortChoices, effortName, findModel, modelByKey, modelName, pageOf, pickedSelection, providerByKey, sessionModelOf, sameSelection } from './models.js'
 import { publishStatus } from './status.js'
@@ -90,6 +91,19 @@ export function apply(ctx, config) {
   // prompt reaches DSH.
   const promptSenders = new Map()
   const principals = createPrincipalTagger()
+  /** What other plugins add through `telegramTopics.extend()` (src/extensions.js). */
+  const extensions = createExtensions({
+    builtIn: BOT_COMMANDS.map((entry) => entry.command),
+    onChange: () => republishCommands(),
+    onError: (name, error) => reportError(`extension ${name}`, error),
+  })
+  /** Messages an inbound extension handed on, with the marker line it gave them. */
+  const extended = new WeakMap()
+  /** Bytes of the file ids inbound extensions made up, until `downloadTelegramFile` takes them. */
+  const extensionFiles = new Map()
+  /** The polling lifetime the command menu was published with, to publish it again when extensions change. */
+  let commandsSignal
+  let commandsTimer
   /** Agent API calls use this lifetime; the bot polling lifetime is separate. */
   const bridgeAbort = new AbortController()
   /** Control chat id used for lifecycle notifications. */
@@ -770,14 +784,44 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Call one Bot API method. Errors carry Telegram's description, never the
-   * token or the request URL.
+   * Call one Bot API method. A call into a chat passes the outbound
+   * extensions first, which may send something else instead or refuse it.
+   * @param method - Bot API method.
+   * @param payload - JSON body.
+   * @param signal - runtime lifetime.
+   * @param timeoutMs - socket inactivity bound.
+   * @param encoded - a prepared upload body from `encodeUpload`.
+   * @returns the method result.
+   */
+  async function call(method, payload, signal, timeoutMs = 30_000, encoded) {
+    const chatId = method !== 'getUpdates' && payload !== null && typeof payload === 'object' ? payload.chat_id : undefined
+    if (chatId === undefined || !extensions.outbound) return callTelegram(method, payload, signal, timeoutMs, encoded)
+    const request = encoded === undefined ? { method, payload } : { method, payload: encoded.fields, file: encoded.file }
+    const sent = await extensions.send(request, extensionContext(chatId, request.payload.message_thread_id ?? request.payload.direct_messages_topic_id, signal))
+    if (sent === request) return callTelegram(method, payload, signal, timeoutMs, encoded)
+    return sendRequest(sent, signal, timeoutMs)
+  }
+
+  /**
+   * Send one request as it is, past the outbound extensions.
+   * @param request - `{ method, payload, file }`; with `file` (`{ field, name,
+   *   data, contentType }`) the payload's fields go as form fields of the upload.
+   * @returns the method result.
+   */
+  async function sendRequest({ method, payload, file }, signal, timeoutMs = 30_000) {
+    if (file === undefined) return callTelegram(method, payload, signal, timeoutMs)
+    return callTelegram(method, { chat_id: payload.chat_id }, signal, Math.max(timeoutMs, 120_000), encodeUpload(payload, file))
+  }
+
+  /**
+   * Call one Bot API method, past the extensions. Errors carry Telegram's
+   * description, never the token or the request URL.
    * @param method - Bot API method.
    * @param payload - JSON body.
    * @param signal - runtime lifetime.
    * @returns the method result.
    */
-  async function call(method, payload, signal, timeoutMs = 30_000, encoded) {
+  async function callTelegram(method, payload, signal, timeoutMs = 30_000, encoded) {
     const token = await resolveToken()
     if (token === undefined) throw new Error('TELEGRAM_BOT_TOKEN is not configured')
     if (process.env.NODE_ENV !== 'test' && payload !== null && typeof payload === 'object' && payload.chat_id !== undefined && method !== 'getUpdates') {
@@ -926,8 +970,12 @@ export function apply(ctx, config) {
    * @param signal - runtime lifetime.
    */
   async function publishCommands(signal) {
+    commandsSignal = signal
     const language = botLanguage()
-    const commands = language === 'ru' ? BOT_COMMANDS_RU : BOT_COMMANDS
+    const commands = [
+      ...(language === 'ru' ? BOT_COMMANDS_RU : BOT_COMMANDS),
+      ...extensions.commands().map((entry) => ({ command: entry.command, description: describeCommand(entry, language) })),
+    ]
     try {
       await call('setMyCommands', { commands, scope: { type: 'default' } }, signal, 15_000)
       if (language === 'ru') {
@@ -940,6 +988,15 @@ export function apply(ctx, config) {
       if (!signal.aborted) warn(`setMyCommands failed: ${messageOf(error)}`)
       await publishStatus({ commands: 'failed', detail: messageOf(error) })
     }
+  }
+
+  /** Publish the menu again once extensions stop changing, while the bot runs. */
+  function republishCommands() {
+    clearTimeout(commandsTimer)
+    commandsTimer = setTimeout(() => {
+      if (commandsSignal !== undefined && !commandsSignal.aborted) void publishCommands(commandsSignal)
+    }, 1000)
+    commandsTimer.unref?.()
   }
 
   /** Remember that a private chat uses Bot API 10 direct-message topics. */
@@ -1066,6 +1123,9 @@ export function apply(ctx, config) {
    * @returns exact bytes.
    */
   async function downloadTelegramFile(fileId, signal) {
+    // A file an inbound extension made up (a decrypted one, say) is here already.
+    const made = extensionFiles.get(fileId)
+    if (made !== undefined && made.expires > Date.now()) return made.data
     const token = await resolveToken()
     if (token === undefined) throw new Error('TELEGRAM_BOT_TOKEN is not configured')
     const info = await call('getFile', { file_id: fileId }, signal)
@@ -1662,7 +1722,7 @@ export function apply(ctx, config) {
    */
   async function consumeQuestionReply(chat, text, signal) {
     const command = normalizeCommand(text.trim().split(/\s+/u)[0])
-    if (BOT_COMMANDS.some((entry) => `/${entry.command}` === command)) return false
+    if (BOT_COMMANDS.some((entry) => `/${entry.command}` === command) || extensions.command(command) !== undefined) return false
     const pending = pendingQuestionFor(chat.chatId, chat.threadId)
     if (pending === undefined || !pending.awaitingCustom) return false
     const question = pending.questions[pending.index]
@@ -2092,7 +2152,7 @@ export function apply(ctx, config) {
    */
   async function flushThinking(chat) {
     return queueAuxEdit(chat, 'thinkingEdit', 'thinking-edit', async () => {
-      if (chat.adopting) return
+      if (chat.adopting || !extensions.liveDrafts(chat.chatId)) return
       // The answer message is the important stream. Do not put reasoning edits
       // in front of an answer edit that is waiting on Telegram.
       if (chat.answerFlushing || (chat.editTimer !== null && chat.text.length > 0)) return
@@ -2152,7 +2212,7 @@ export function apply(ctx, config) {
 
   async function flushTool(chat) {
     return queueAuxEdit(chat, 'toolEdit', 'tool-edit', async () => {
-      if (chat.done || chat.adopting || chat.tools.length === 0) return
+      if (chat.done || chat.adopting || chat.tools.length === 0 || !extensions.liveDrafts(chat.chatId)) return
       // Same priority rule as reasoning: a live answer must not queue behind
       // tool display edits.
       if (chat.answerFlushing || (chat.editTimer !== null && chat.text.length > 0)) return
@@ -2434,9 +2494,11 @@ export function apply(ctx, config) {
     // The goal panel is a normal per-topic message placed immediately before
     // the generation placeholder; it is not pinned.
     await showGoalBeforeTurn(chat)
-    const answer = await sendPlain(chat.chatId, tr('⏳ Generating…', '⏳ Генерирую…'), bridgeAbort.signal, chat.threadId)
+    // A chat an extension keeps without live drafts shows "typing…" and then the answer.
+    const live = extensions.liveDrafts(chat.chatId)
+    const answer = live ? await sendPlain(chat.chatId, tr('⏳ Generating…', '⏳ Генерирую…'), bridgeAbort.signal, chat.threadId) : undefined
     chat.messageId = answer?.message_id ?? null
-    if (readLive(config.showThinking, true) === true) {
+    if (live && readLive(config.showThinking, true) === true) {
       const thinking = await sendPlain(chat.chatId, '💭 Thinking…', bridgeAbort.signal, chat.threadId)
       chat.thinkingMessageId = thinking?.message_id ?? null
     }
@@ -2507,14 +2569,15 @@ export function apply(ctx, config) {
         chat.adopting = false
         return
       }
-      const answer = await sendPlain(chat.chatId, tr('⏳ Generating…', '⏳ Генерирую…'), bridgeAbort.signal, chat.threadId)
+      const live = extensions.liveDrafts(chat.chatId)
+      const answer = live ? await sendPlain(chat.chatId, tr('⏳ Generating…', '⏳ Генерирую…'), bridgeAbort.signal, chat.threadId) : undefined
       if (chat.done || chat.turnSource !== 'goal' || chat.turnEpoch !== epoch) {
         chat.adopting = false
         if (answer?.message_id !== undefined) await deleteMessage(chat.chatId, chat.threadId, answer.message_id)
         return
       }
       chat.messageId = answer?.message_id ?? null
-      if (readLive(config.showThinking, true) === true) {
+      if (live && readLive(config.showThinking, true) === true) {
         const thinking = await sendPlain(chat.chatId, '💭 Thinking…', bridgeAbort.signal, chat.threadId)
         if (chat.done || chat.turnSource !== 'goal' || chat.turnEpoch !== epoch) {
           chat.adopting = false
@@ -2594,13 +2657,14 @@ export function apply(ctx, config) {
       if (goal) await showMirrorGoalPanel(chat)
       else if (prompt !== undefined) await sendPlain(chat.chatId, prompt, bridgeAbort.signal, chat.threadId)
       if (!current()) return
-      const answer = await sendPlain(chat.chatId, tr('⏳ Generating…', '⏳ Генерирую…'), bridgeAbort.signal, chat.threadId)
+      const live = extensions.liveDrafts(chat.chatId)
+      const answer = live ? await sendPlain(chat.chatId, tr('⏳ Generating…', '⏳ Генерирую…'), bridgeAbort.signal, chat.threadId) : undefined
       if (!current()) {
         if (answer?.message_id !== undefined) await deleteMessage(chat.chatId, chat.threadId, answer.message_id)
         return
       }
       chat.messageId = answer?.message_id ?? null
-      if (readLive(config.showThinking, true) === true) {
+      if (live && readLive(config.showThinking, true) === true) {
         const thinking = await sendPlain(chat.chatId, '💭 Thinking…', bridgeAbort.signal, chat.threadId)
         if (!current()) {
           if (thinking?.message_id !== undefined) await deleteMessage(chat.chatId, chat.threadId, thinking.message_id)
@@ -3983,6 +4047,24 @@ export function apply(ctx, config) {
       return
     }
 
+    // Inbound extensions see the message first: they may answer it themselves
+    // or hand on what it says (an opened encrypted message, say).
+    if (extensions.inbound && !extended.has(message)) {
+      let seen
+      try {
+        seen = await extensions.receive(message, { ...extensionContext(chat.id, threadId, signal), type })
+      } catch (error) {
+        // Nothing reaches the session that an extension could not read.
+        reportError('extension', error)
+        return
+      }
+      if (seen === null) return
+      for (const [fileId, data] of seen.files) extensionFiles.set(fileId, { data, expires: Date.now() + 15 * 60_000 })
+      for (const [fileId, file] of extensionFiles) if (file.expires < Date.now()) extensionFiles.delete(fileId)
+      extended.set(seen.message, seen.marker)
+      if (seen.message !== message) return handleMessage(seen.message, signal, type)
+    }
+
     const chatState = await chatFor(chat.id, threadId)
     // Forwarded text is content, never an answer to a pending question or a command.
     if (!forwarded && await consumeQuestionReply(chatState, text ?? '', signal)) return
@@ -4054,7 +4136,7 @@ export function apply(ctx, config) {
             ? `${tr('Current session', 'Текущая сессия')}: <code>${chatState.sessionId}</code>\n`
             : `${tr('Global topic. Choose a session or create a new one.', 'Глобальный чат. Выбери сессию или создай новую.')}\n`) +
           `\n<b>${tr('First run', 'Первый запуск')}:</b> @BotFather → Bot Settings → <b>Threaded mode</b> → ${tr('Enable', 'Включить')}.\n` +
-          `${tr('Commands', 'Команды')}: /sessions, /new, /current, /menu, /rename, /topic, /fork, /last, /clear, /stop, /restart, /status, /id, /ping, /goal.`,
+          `${tr('Commands', 'Команды')}: /sessions, /new, /current, /menu, /rename, /topic, /fork, /last, /clear, /stop, /restart, /status, /id, /ping, /goal${extensions.commands().map((entry) => `, /${entry.command}`).join('')}.`,
         signal,
         threadId,
       )
@@ -4571,6 +4653,16 @@ export function apply(ctx, config) {
       await send(chat.id, 'pong', signal, threadId)
       return
     }
+    const added = extensions.command(command)
+    if (added !== undefined) {
+      try {
+        await added.run(parts.slice(1), { ...extensionContext(chat.id, threadId, signal), message })
+      } catch (error) {
+        reportError(`/${added.command}`, error)
+        await send(chat.id, `❌ /${added.command}: ${escapeHtml(messageOf(error))}`, signal, threadId)
+      }
+      return
+    }
     if (command !== undefined && command.startsWith('/')) {
       await send(chat.id, tr('Unknown command. /help lists commands.', 'Неизвестная команда. /help — список.'), signal, threadId)
       return
@@ -4650,7 +4742,35 @@ export function apply(ctx, config) {
       const ask = tr('Analyze the attached file.', 'Проанализируй приложенный файл.')
       text = text.length === 0 ? ask : `${text}\n\n${ask}`
     }
+    // The line an inbound extension put on the message (how it arrived, say).
+    const marker = extended.get(message)
+    if (marker !== undefined) text = text.length > 0 ? `${marker}\n${text}` : marker
     return { text, attachments, messageId: message.message_id, from: message.from }
+  }
+
+  /**
+   * What an extension gets with a message, a request or a command (see
+   * `telegramTopics.extend`).
+   * @param chatId - Telegram chat.
+   * @param threadId - topic thread, when known.
+   * @param signal - request lifetime.
+   */
+  function extensionContext(chatId, threadId, signal) {
+    return {
+      chatId,
+      threadId,
+      botId: me?.id,
+      language: botLanguage(),
+      signal,
+      /** Topic fields for a request into this topic. */
+      target: topicTarget(chatId, threadId),
+      /** Send a request as it is, past the outbound extensions. */
+      send: (request) => sendRequest(request, signal),
+      /** Send a text into this topic the usual way, outbound extensions included. */
+      reply: (text) => sendPlain(chatId, text, signal, threadId),
+      /** The bytes of a Telegram file id. */
+      download: (fileId) => downloadTelegramFile(fileId, signal),
+    }
   }
 
   /**
@@ -5214,45 +5334,44 @@ export function apply(ctx, config) {
   /** File types Telegram shows inline as photos. */
   const PHOTO_TYPES = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }
 
+  /**
+   * Prepare a file upload body.
+   * @param fields - form fields: the chat, the topic and any more (objects go as JSON).
+   * @param file - `{ field, name, data, contentType }`.
+   * @returns what `call` takes as `encoded`, with the fields and file the outbound extensions see.
+   */
+  function encodeUpload(fields, file) {
+    const boundary = `----dsh-telegram-${randomUUID()}`
+    const safeName = file.name.replace(/["\r\n]/gu, '_')
+    const parts = Object.entries(fields).map(([name, value]) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${typeof value === 'object' ? JSON.stringify(value) : value}\r\n`)
+    parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${safeName}"\r\nContent-Type: ${file.contentType ?? 'application/octet-stream'}\r\n\r\n`)
+    return {
+      body: Buffer.concat([
+        Buffer.from(parts.join(''), 'utf8'),
+        file.data,
+        Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+      ]),
+      contentType: `multipart/form-data; boundary=${boundary}`,
+      fields,
+      file,
+    }
+  }
+
   /** Upload one local file into a topic. */
   async function uploadFile(chatId, threadId, file, signal) {
     const photo = PHOTO_TYPES[extname(file.name).toLowerCase()] !== undefined && file.data.length <= 10 * 1024 * 1024
     const method = photo ? 'sendPhoto' : 'sendDocument'
-    const field = photo ? 'photo' : 'document'
-    const boundary = `----dsh-telegram-${randomUUID()}`
-    const safeName = file.name.replace(/["\r\n]/gu, '_')
+    const part = { field: photo ? 'photo' : 'document', name: file.name, data: file.data, contentType: 'application/octet-stream' }
     const target = topicTarget(chatId, threadId)
-    const bodyFor = (topicField, topicId) => {
-      const parts = [
-        `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n`,
-        `--${boundary}\r\nContent-Disposition: form-data; name="${topicField}"\r\n\r\n${topicId}\r\n`,
-        `--${boundary}\r\nContent-Disposition: form-data; name="${field}"; filename="${safeName}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
-      ]
-      return Buffer.concat([
-        Buffer.from(parts.join(''), 'utf8'),
-        file.data,
-        Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
-      ])
-    }
-    const contentType = `multipart/form-data; boundary=${boundary}`
     if (typeof target.direct_messages_topic_id === 'number') {
-      return call(method, { chat_id: chatId }, signal, 120_000, {
-        body: bodyFor('direct_messages_topic_id', target.direct_messages_topic_id),
-        contentType,
-      })
+      return call(method, { chat_id: chatId }, signal, 120_000, encodeUpload({ chat_id: chatId, direct_messages_topic_id: target.direct_messages_topic_id }, part))
     }
     try {
-      return await call(method, { chat_id: chatId }, signal, 120_000, {
-        body: bodyFor('message_thread_id', threadId),
-        contentType,
-      })
+      return await call(method, { chat_id: chatId }, signal, 120_000, encodeUpload({ chat_id: chatId, message_thread_id: threadId }, part))
     } catch (error) {
       // Bot API 10 may reject message_thread_id for private-chat topics.
       if (!/message thread not found/i.test(messageOf(error))) throw error
-      return call(method, { chat_id: chatId }, signal, 120_000, {
-        body: bodyFor('direct_messages_topic_id', threadId),
-        contentType,
-      })
+      return call(method, { chat_id: chatId }, signal, 120_000, encodeUpload({ chat_id: chatId, direct_messages_topic_id: threadId }, part))
     }
   }
 
@@ -5366,6 +5485,13 @@ export function apply(ctx, config) {
         }
       })
       .sort((left, right) => left.chatId - right.chatId || left.threadId - right.threadId),
+    /**
+     * Add an extension to the bridge (README, "Extensions"); call it inside
+     * `ctx.effect()` so it goes with the plugin that added it.
+     * @param extension - `{ name, inbound, outbound, liveDrafts, commands }`.
+     * @returns the function that removes it.
+     */
+    extend: (extension) => extensions.add(extension),
   }
   if (typeof ctx.provide === 'function') ctx.provide('telegramTopics', topicService)
 

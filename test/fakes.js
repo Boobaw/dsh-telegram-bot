@@ -20,6 +20,10 @@ export function makeHost() {
   const created = []
   const logs = []
   const cleanups = []
+  /** Services the plugin provides to others, by name. */
+  const provided = {}
+  /** Files the plugin handed to the attachment store. */
+  const saved = []
   let sequence = 0
 
   function makeAgent(id, cwd) {
@@ -72,15 +76,20 @@ export function makeHost() {
       get: () => undefined,
       create: async () => ({ id: 'workspace-new', attachSession() {} }),
     },
+    attachments: {
+      async saveFile({ data, name }) { saved.push({ name, data }); return { attachmentId: `file-${saved.length}`, name, bytes: data.length } },
+      async saveImage({ data, name, mediaType }) { saved.push({ name, data }); return { attachmentId: `image-${saved.length}`, name, bytes: data.length, mediaType, width: 1, height: 1 } },
+    },
     llm: { listModels: async () => [], resolveModel: async () => ({ context: { contextWindow: 1_000_000 } }) },
   }
   const ctx = {
+    provide(name, value) { provided[name] = value },
     logger: { info(message) { logs.push(`I ${message}`) }, warn(message) { logs.push(`W ${message}`) } },
-    get: (name) => services[name],
+    get: (name) => services[name] ?? provided[name],
     on(name, fn) { hostEvents.on(name, fn); return () => hostEvents.off(name, fn) },
     effect(fn) { cleanups.push(fn()) },
   }
-  return { ctx, live, goals, created, logs, makeAgent, cleanup: () => { for (const fn of cleanups) fn?.() } }
+  return { ctx, live, goals, provided, saved, created, logs, makeAgent, cleanup: () => { for (const fn of cleanups) fn?.() } }
 }
 
 /**
@@ -109,10 +118,12 @@ export function makeTelegram() {
       }, delay)
     }
     request.end = (value = '') => {
-      const body = value.length > 0 ? JSON.parse(value) : undefined
+      // A file upload is multipart: the tests see its text and the file's bytes as `raw`.
+      const multipart = String(options.headers?.['content-type']).startsWith('multipart/')
+      const body = value.length > 0 && !multipart ? JSON.parse(value) : undefined
       if (method === 'getMe') return deliver({ ok: true, result: { id: 1, username: 'testbot' } })
       if (method === 'getUpdates') return deliver({ ok: true, result: pending.splice(0) }, 15)
-      calls.push({ method, body })
+      calls.push({ method, body, ...(multipart ? { raw: Buffer.from(value) } : {}) })
       if (method === 'createForumTopic') {
         topicId += 1
         return deliver({ ok: true, result: { message_thread_id: topicId, name: body.name } })
